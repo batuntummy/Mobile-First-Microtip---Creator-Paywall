@@ -6,6 +6,10 @@
 (define-constant err-unauthorized (err u104))
 (define-constant err-invalid-amount (err u105))
 
+(define-constant err-tier-not-found (err u106))
+(define-constant err-subscription-active (err u107))
+(define-constant subscription-duration  u4320)
+
 (define-data-var platform-fee uint u25)
 
 (define-map creators principal {
@@ -183,3 +187,69 @@
 
 (define-read-only (get-next-content-id)
   (var-get next-content-id))
+
+(define-map subscription-tiers { creator: principal, tier-id: uint } {
+  tier-name: (string-ascii 50),
+  monthly-price: uint,
+  benefits-count: uint,
+  active-subs: uint,
+  created-at: uint
+})
+
+(define-map active-subscriptions { subscriber: principal, creator: principal, tier-id: uint } {
+  started-at: uint,
+  expires-at: uint,
+  total-paid: uint,
+  auto-renew: bool
+})
+
+(define-map creator-tier-count principal uint)
+
+(define-read-only (get-subscription-tier (creator principal) (tier-id uint))
+  (map-get? subscription-tiers { creator: creator, tier-id: tier-id }))
+
+(define-read-only (is-subscribed (subscriber principal) (creator principal) (tier-id uint))
+  (match (map-get? active-subscriptions { subscriber: subscriber, creator: creator, tier-id: tier-id })
+    sub-data (> (get expires-at sub-data) stacks-block-height)
+    false))
+
+(define-read-only (get-active-subscription (subscriber principal) (creator principal) (tier-id uint))
+  (map-get? active-subscriptions { subscriber: subscriber, creator: creator, tier-id: tier-id }))
+
+(define-public (create-subscription-tier (tier-name (string-ascii 50)) (monthly-price uint))
+  (let ((creator tx-sender)
+        (tier-id (default-to u0 (map-get? creator-tier-count creator))))
+    (asserts! (is-some (get-creator creator)) err-not-found)
+    (asserts! (> monthly-price u0) err-invalid-amount)
+    (map-set subscription-tiers { creator: creator, tier-id: (+ tier-id u1) } {
+      tier-name: tier-name,
+      monthly-price: monthly-price,
+      benefits-count: u0,
+      active-subs: u0,
+      created-at: stacks-block-height
+    })
+    (map-set creator-tier-count creator (+ tier-id u1))
+    (ok (+ tier-id u1))))
+
+(define-public (subscribe-to-tier (creator principal) (tier-id uint))
+  (let ((subscriber tx-sender)
+        (tier-data (unwrap! (get-subscription-tier creator tier-id) err-tier-not-found))
+        (price (get monthly-price tier-data))
+        (fee (/ (* price (var-get platform-fee)) u1000))
+        (expiry-block (+ stacks-block-height subscription-duration)))
+    (asserts! (is-some (get-creator creator)) err-not-found)
+    (asserts! (not (is-subscribed subscriber creator tier-id)) err-subscription-active)
+    (try! (stx-transfer? price subscriber (as-contract tx-sender)))
+    (try! (as-contract (stx-transfer? (- price fee) tx-sender creator)))
+    (map-set active-subscriptions { subscriber: subscriber, creator: creator, tier-id: tier-id } {
+      started-at: stacks-block-height,
+      expires-at: expiry-block,
+      total-paid: price,
+      auto-renew: false
+    })
+    (map-set subscription-tiers { creator: creator, tier-id: tier-id }
+      (merge tier-data { active-subs: (+ (get active-subs tier-data) u1) }))
+    (map-set creators creator
+      (merge (unwrap! (get-creator creator) err-not-found)
+        { total-earnings: (+ (get total-earnings (unwrap! (get-creator creator) err-not-found)) (- price fee)) }))
+    (ok expiry-block)))
